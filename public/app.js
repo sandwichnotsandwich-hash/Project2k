@@ -36,6 +36,15 @@ function clearAuth() {
 }
 function isLoggedIn() { return !!getToken(); }
 
+// True once this account's goals have been read from the server since the page
+// loaded or the account signed in. Until then a goal change is not sent: every
+// save sends all three goals, so it would wipe any goal this browser has not
+// seen yet.
+let goalsLoaded = false;
+// Counts the goal saves sent. A goals reply that was asked for before the
+// latest save may be older than that save, so fetchGoals() ignores it.
+let goalSavesSent = 0;
+
 async function authFetch(url, options = {}) {
   const token = getToken();
   if (!token) { showLogin(); throw new Error('Not authenticated'); }
@@ -81,6 +90,7 @@ function showApp() {
 
 function showLogin() {
   clearAuth();
+  goalsLoaded = false;
   document.getElementById('login-screen').style.display = 'flex';
   document.getElementById('app-wrapper').style.display = 'none';
 }
@@ -96,6 +106,7 @@ window.handleGoogleSignIn = async function(response) {
     const data = await res.json();
     if (data.token) {
       setAuth(data.token, data.user);
+      goalsLoaded = false; // this account's goals have not been read yet
       showApp();
       // Start from empty lists and redraw, so the previous account's entries
       // are never on screen while this account's data loads, or if it fails to.
@@ -442,9 +453,13 @@ const targetLabelPlugin = {
 let welcomeDismissedOnServer = false;
 
 async function fetchGoals() {
+  const savesSentBefore = goalSavesSent;
   try {
     const res = await authFetch('/api/goals');
     const { goal_weight, goal_2k, goal_weekly_erg, welcome_dismissed } = await res.json();
+    // A goal save was sent while this reply was on its way, so the reply may
+    // be older than that save: leave everything as the save left it.
+    if (goalSavesSent !== savesSentBefore) return;
     // Server is the source of truth — mirror whatever it returns into
     // localStorage, clearing stale values from other accounts.
     if (goal_weight != null) localStorage.setItem('bulk_goal_weight', goal_weight);
@@ -453,6 +468,7 @@ async function fetchGoals() {
     else localStorage.removeItem('bulk_goal_2k');
     if (goal_weekly_erg != null) localStorage.setItem('bulk_goal_weekly_erg', goal_weekly_erg);
     else localStorage.removeItem('bulk_goal_weekly_erg');
+    goalsLoaded = true; // keep below the lines above: the browser's copy now matches the server
     welcomeDismissedOnServer = !!welcome_dismissed;
     updateHeroStats();
     if (typeof weightChart !== 'undefined' && weightChart) { weightChart.destroy(); weightChart = null; renderWeightChart(); }
@@ -527,9 +543,17 @@ document.getElementById('welcome-save').addEventListener('click', () => {
 // explicitly choose Save or Skip so the server flag gets set.
 
 async function saveGoalsToServer() {
+  if (!goalsLoaded) {
+    // Send nothing. Read the goals again (if that read works, it also puts the
+    // screen back to what the server has) and say why the change was not saved.
+    fetchGoals();
+    alertFailure('Your goals have not loaded yet, so this change was not saved.', new Error('Please try again in a moment.'));
+    return;
+  }
   const gw = localStorage.getItem('bulk_goal_weight');
   const g2k = localStorage.getItem('bulk_goal_2k');
   const gwe = localStorage.getItem('bulk_goal_weekly_erg');
+  goalSavesSent++;
   try {
     await authFetch('/api/goals', {
       method: 'PUT',
@@ -1324,7 +1348,12 @@ document.getElementById('goal-2k-modal').addEventListener('click', (e) => {
 
 document.getElementById('goal-2k-save').addEventListener('click', () => {
   let raw = document.getElementById('goal-2k-input').value;
-  if (!raw.includes(':')) raw = autoFormatTime(raw);
+  if (!raw.includes(':')) {
+    // Digits that skipped the as-you-type formatting (some phone keyboards):
+    // read them the way the formatter would have, so 650 means 6:50.
+    const digits = raw.replace(/[^0-9]/g, '');
+    if (digits) raw = formatGoalDigits(digits);
+  }
   const timeSec = parseTime(raw);
   if (isNaN(timeSec) || timeSec <= 0) return;
   localStorage.setItem('bulk_goal_2k', timeSec);
