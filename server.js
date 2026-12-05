@@ -14,7 +14,17 @@ const googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
 // Database setup
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : false
+  ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : false,
+  // If the database can't be reached within 10 seconds, fail that one request
+  // instead of leaving it waiting forever.
+  connectionTimeoutMillis: 10000
+});
+
+// The database can drop an idle connection at any time (a restart, a network
+// blip). Without this listener that stops the whole server. With it, the pool
+// throws the broken connection away and opens a new one on the next query.
+pool.on('error', (err) => {
+  console.error('Database connection dropped:', err.message);
 });
 
 async function initDB() {
@@ -112,8 +122,42 @@ async function initDB() {
   console.log('Database tables ready');
 }
 
-app.use(express.json());
+// inflate: false = refuse compressed request bodies. The app never sends them,
+// and they were the way in for a known crash bug in the body parser.
+app.use(express.json({ inflate: false }));
 app.use(express.static(path.join(__dirname, 'public')));
+
+// ---- Safety helpers ----
+
+// Every async route must be wrapped in asyncRoute(). Express 4 does not catch
+// errors from async functions, and one uncaught error (for example a failed
+// database query) stops the whole server. The wrapper hands the error to the
+// error handler at the bottom of this file, so only that one request fails.
+const asyncRoute = (handler) => (req, res, next) => {
+  Promise.resolve(handler(req, res, next)).catch(next);
+};
+
+// Dates must look like 2026-12-05 and be a real day on the calendar.
+function isValidDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const day = new Date(value + 'T00:00:00Z');
+  return !Number.isNaN(day.getTime()) && day.toISOString().slice(0, 10) === value;
+}
+
+// A goal is optional: null or missing means "no goal". Otherwise it must be a
+// plain number between min and max.
+function isValidGoal(value, min, max) {
+  return value == null || (Number.isFinite(value) && value >= min && value <= max);
+}
+
+// The :id in URLs like /api/weights/:id must be a whole number that fits in a
+// Postgres INTEGER. Express runs this check for every route with :id in its path.
+app.param('id', (req, res, next, id) => {
+  if (!/^[1-9]\d{0,9}$/.test(id) || Number(id) > 2147483647) {
+    return res.status(400).json({ error: 'Invalid id' });
+  }
+  next();
+});
 
 // ---- Auth Middleware ----
 
@@ -138,7 +182,7 @@ app.get('/api/auth/config', (req, res) => {
   res.json({ clientId: GOOGLE_CLIENT_ID });
 });
 
-app.post('/api/auth/google', async (req, res) => {
+app.post('/api/auth/google', asyncRoute(async (req, res) => {
   const { credential } = req.body;
   if (!credential) return res.status(400).json({ error: 'Credential required' });
 
@@ -169,48 +213,53 @@ app.post('/api/auth/google', async (req, res) => {
     console.error('Google auth error:', err.message);
     res.status(401).json({ error: 'Invalid Google credential' });
   }
-});
+}));
 
-app.get('/api/auth/me', requireAuth, async (req, res) => {
+app.get('/api/auth/me', requireAuth, asyncRoute(async (req, res) => {
   const { rows } = await pool.query('SELECT id, name, email, picture FROM users WHERE id = $1', [req.userId]);
   if (rows.length === 0) return res.status(404).json({ error: 'User not found' });
   res.json(rows[0]);
-});
+}));
 
 // ---- Goals API ----
-app.get('/api/goals', requireAuth, async (req, res) => {
+app.get('/api/goals', requireAuth, asyncRoute(async (req, res) => {
   const { rows } = await pool.query(
     'SELECT goal_weight, goal_2k, goal_weekly_erg, welcome_dismissed FROM users WHERE id = $1',
     [req.userId]
   );
   if (rows.length === 0) return res.status(404).json({ error: 'User not found' });
   res.json(rows[0]);
-});
+}));
 
-app.put('/api/goals', requireAuth, async (req, res) => {
+app.put('/api/goals', requireAuth, asyncRoute(async (req, res) => {
   const { goal_weight, goal_2k, goal_weekly_erg } = req.body;
+  // Same limits as the entries each goal is compared with (10080 = minutes in a week).
+  if (!isValidGoal(goal_weight, 1, 500)) return res.status(400).json({ error: 'Goal weight must be between 1 and 500 lbs' });
+  if (!isValidGoal(goal_2k, 1, 3600)) return res.status(400).json({ error: '2K goal must be between 1 second and 60 minutes' });
+  if (!isValidGoal(goal_weekly_erg, 1, 10080)) return res.status(400).json({ error: 'Weekly erg goal must be between 1 and 10080 minutes' });
   await pool.query(
     'UPDATE users SET goal_weight = $1, goal_2k = $2, goal_weekly_erg = $3 WHERE id = $4',
     [goal_weight ?? null, goal_2k ?? null, goal_weekly_erg ?? null, req.userId]
   );
   res.json({ success: true });
-});
+}));
 
-app.post('/api/welcome/dismiss', requireAuth, async (req, res) => {
+app.post('/api/welcome/dismiss', requireAuth, asyncRoute(async (req, res) => {
   await pool.query('UPDATE users SET welcome_dismissed = TRUE WHERE id = $1', [req.userId]);
   res.json({ success: true });
-});
+}));
 
 // ---- Weight API ----
 
-app.get('/api/weights', requireAuth, async (req, res) => {
+app.get('/api/weights', requireAuth, asyncRoute(async (req, res) => {
   const { rows } = await pool.query('SELECT * FROM weights WHERE user_id = $1 ORDER BY date ASC', [req.userId]);
   res.json(rows);
-});
+}));
 
-app.post('/api/weights', requireAuth, async (req, res) => {
+app.post('/api/weights', requireAuth, asyncRoute(async (req, res) => {
   const { date, weight } = req.body;
   if (!date || weight == null) return res.status(400).json({ error: 'Date and weight are required' });
+  if (!isValidDate(date)) return res.status(400).json({ error: 'Date must look like 2026-12-05' });
   const w = parseFloat(weight);
   if (isNaN(w) || w <= 0 || w > 500) return res.status(400).json({ error: 'Weight must be between 0 and 500 lbs' });
   const { rows } = await pool.query(`
@@ -219,9 +268,9 @@ app.post('/api/weights', requireAuth, async (req, res) => {
     RETURNING *
   `, [req.userId, date, w]);
   res.json(rows[0]);
-});
+}));
 
-app.put('/api/weights/:id', requireAuth, async (req, res) => {
+app.put('/api/weights/:id', requireAuth, asyncRoute(async (req, res) => {
   const { weight } = req.body;
   const { id } = req.params;
   if (weight == null) return res.status(400).json({ error: 'Weight is required' });
@@ -230,25 +279,26 @@ app.put('/api/weights/:id', requireAuth, async (req, res) => {
   const { rows } = await pool.query('UPDATE weights SET weight = $1 WHERE id = $2 AND user_id = $3 RETURNING *', [w, id, req.userId]);
   if (rows.length === 0) return res.status(404).json({ error: 'Entry not found' });
   res.json(rows[0]);
-});
+}));
 
-app.delete('/api/weights/:id', requireAuth, async (req, res) => {
+app.delete('/api/weights/:id', requireAuth, asyncRoute(async (req, res) => {
   const { id } = req.params;
   const { rowCount } = await pool.query('DELETE FROM weights WHERE id = $1 AND user_id = $2', [id, req.userId]);
   if (rowCount === 0) return res.status(404).json({ error: 'Entry not found' });
   res.json({ success: true });
-});
+}));
 
 // ---- 2K Erg Time API ----
 
-app.get('/api/ergtimes', requireAuth, async (req, res) => {
+app.get('/api/ergtimes', requireAuth, asyncRoute(async (req, res) => {
   const { rows } = await pool.query('SELECT * FROM ergtimes WHERE user_id = $1 ORDER BY date ASC', [req.userId]);
   res.json(rows);
-});
+}));
 
-app.post('/api/ergtimes', requireAuth, async (req, res) => {
+app.post('/api/ergtimes', requireAuth, asyncRoute(async (req, res) => {
   const { date, time_seconds } = req.body;
   if (!date || time_seconds == null) return res.status(400).json({ error: 'Date and time are required' });
+  if (!isValidDate(date)) return res.status(400).json({ error: 'Date must look like 2026-12-05' });
   const t = parseFloat(time_seconds);
   if (isNaN(t) || t <= 0 || t > 3600) return res.status(400).json({ error: 'Time must be between 0 and 60 minutes' });
   const { rows } = await pool.query(`
@@ -257,9 +307,9 @@ app.post('/api/ergtimes', requireAuth, async (req, res) => {
     RETURNING *
   `, [req.userId, date, t]);
   res.json(rows[0]);
-});
+}));
 
-app.put('/api/ergtimes/:id', requireAuth, async (req, res) => {
+app.put('/api/ergtimes/:id', requireAuth, asyncRoute(async (req, res) => {
   const { time_seconds } = req.body;
   const { id } = req.params;
   if (time_seconds == null) return res.status(400).json({ error: 'Time is required' });
@@ -268,25 +318,26 @@ app.put('/api/ergtimes/:id', requireAuth, async (req, res) => {
   const { rows } = await pool.query('UPDATE ergtimes SET time_seconds = $1 WHERE id = $2 AND user_id = $3 RETURNING *', [t, id, req.userId]);
   if (rows.length === 0) return res.status(404).json({ error: 'Entry not found' });
   res.json(rows[0]);
-});
+}));
 
-app.delete('/api/ergtimes/:id', requireAuth, async (req, res) => {
+app.delete('/api/ergtimes/:id', requireAuth, asyncRoute(async (req, res) => {
   const { id } = req.params;
   const { rowCount } = await pool.query('DELETE FROM ergtimes WHERE id = $1 AND user_id = $2', [id, req.userId]);
   if (rowCount === 0) return res.status(404).json({ error: 'Entry not found' });
   res.json({ success: true });
-});
+}));
 
 // ---- Erg Practice API ----
 
-app.get('/api/ergpractice', requireAuth, async (req, res) => {
+app.get('/api/ergpractice', requireAuth, asyncRoute(async (req, res) => {
   const { rows } = await pool.query('SELECT * FROM ergpractice WHERE user_id = $1 ORDER BY date ASC, created_at ASC', [req.userId]);
   res.json(rows);
-});
+}));
 
-app.post('/api/ergpractice', requireAuth, async (req, res) => {
+app.post('/api/ergpractice', requireAuth, asyncRoute(async (req, res) => {
   const { date, minutes } = req.body;
   if (!date || minutes == null) return res.status(400).json({ error: 'Date and minutes are required' });
+  if (!isValidDate(date)) return res.status(400).json({ error: 'Date must look like 2026-12-05' });
   const m = parseFloat(minutes);
   if (isNaN(m) || m <= 0 || m > 1440) return res.status(400).json({ error: 'Minutes must be between 0 and 1440' });
   const { rows } = await pool.query(
@@ -294,13 +345,25 @@ app.post('/api/ergpractice', requireAuth, async (req, res) => {
     [req.userId, date, m]
   );
   res.json(rows[0]);
-});
+}));
 
-app.delete('/api/ergpractice/:id', requireAuth, async (req, res) => {
+app.delete('/api/ergpractice/:id', requireAuth, asyncRoute(async (req, res) => {
   const { id } = req.params;
   const { rowCount } = await pool.query('DELETE FROM ergpractice WHERE id = $1 AND user_id = $2', [id, req.userId]);
   if (rowCount === 0) return res.status(404).json({ error: 'Entry not found' });
   res.json({ success: true });
+}));
+
+// ---- Error handler (keep this below every route) ----
+// Any error from the routes above lands here. The visitor gets a short JSON
+// message, the details go to the server log, and the server keeps running.
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  // Errors caused by the request itself (for example malformed JSON) arrive
+  // with a 4xx status already set. Everything else is our problem: a 500.
+  const status = err.status >= 400 && err.status < 500 ? err.status : 500;
+  if (status === 500) console.error(`${req.method} ${req.path} failed:`, err);
+  res.status(status).json({ error: status === 500 ? 'Server error, please try again' : 'Invalid request' });
 });
 
 // Start server
