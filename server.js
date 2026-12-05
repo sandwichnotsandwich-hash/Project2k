@@ -355,15 +355,21 @@ app.delete('/api/ergpractice/:id', requireAuth, asyncRoute(async (req, res) => {
 }));
 
 // ---- Error handler (keep this below every route) ----
-// Any error from the routes above lands here. The visitor gets a short JSON
+// Any error from the routes above lands here. The visitor gets a short
 // message, the details go to the server log, and the server keeps running.
 app.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
   // Errors caused by the request itself (for example malformed JSON) arrive
   // with a 4xx status already set. Everything else is our problem: a 500.
   const status = err.status >= 400 && err.status < 500 ? err.status : 500;
-  if (status === 500) console.error(`${req.method} ${req.path} failed:`, err);
-  res.status(status).json({ error: status === 500 ? 'Server error, please try again' : 'Invalid request' });
+  if (status === 500) {
+    console.error(`${req.method} ${req.path} failed:`, err);
+    // Plain text on purpose. Front-end code that reads every JSON reply as data
+    // (ours did until December 2026, and old copies stay open in browser tabs)
+    // would mistake a JSON error here for "no goals" or "no entries".
+    return res.status(500).type('text').send('Server error, please try again');
+  }
+  res.status(status).json({ error: 'Invalid request' });
 });
 
 // Start server
