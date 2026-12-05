@@ -40,8 +40,20 @@ async function authFetch(url, options = {}) {
   const token = getToken();
   if (!token) { showLogin(); throw new Error('Not authenticated'); }
   options.headers = { ...options.headers, 'Authorization': `Bearer ${token}` };
-  const res = await fetch(url, options);
+  let res;
+  try {
+    res = await fetch(url, options);
+  } catch (err) {
+    // No reply at all: offline, or the server could not be reached.
+    throw new Error('Could not reach the server. Check your connection and try again.');
+  }
   if (res.status === 401) { showLogin(); throw new Error('Session expired'); }
+  if (!res.ok) {
+    // Any other failed reply (400, 404, 500...) is an error, not data.
+    // Use the server's own message when it sent one.
+    const data = await res.json().catch(() => null);
+    throw new Error(data && typeof data.error === 'string' ? data.error : 'Something went wrong. Please try again.');
+  }
   return res;
 }
 
@@ -75,6 +87,9 @@ window.handleGoogleSignIn = async function(response) {
     if (data.token) {
       setAuth(data.token, data.user);
       showApp();
+      // Start from empty lists, so a failed load can never leave the
+      // previous account's entries on screen.
+      weightEntries = []; ergEntries = []; practiceEntries = [];
       fetchGoals();
       fetchWeights();
       fetchPractice();
@@ -170,6 +185,13 @@ function showMsg(el, text, type) {
   el.textContent = text;
   el.className = `form-message ${type}`;
   setTimeout(() => { el.textContent = ''; el.className = 'form-message'; }, 3000);
+}
+
+// For actions with no message line of their own (edit, delete, goals).
+// Says nothing after a sign-out: the sign-in screen is already showing.
+function alertFailure(text, err) {
+  console.error(text, err);
+  if (isLoggedIn()) alert(`${text} ${err.message}`);
 }
 
 function calculateSMA(data, win = 7) {
@@ -425,7 +447,11 @@ async function fetchGoals() {
     if (typeof ergChart !== 'undefined' && ergChart) { ergChart.destroy(); ergChart = null; renderErgChart(); }
     if (typeof practiceChart !== 'undefined' && practiceChart) { practiceChart.destroy(); practiceChart = null; renderPracticeChart(); }
     maybeShowWelcome();
-  } catch (err) { console.error('Failed to fetch goals:', err); }
+  } catch (err) {
+    // A failed reply lands here, so the cached goals and the welcome flag
+    // stay exactly as they were.
+    console.error('Failed to fetch goals:', err);
+  }
 }
 
 // ===================== FIRST-TIME WELCOME MODAL =====================
@@ -502,11 +528,17 @@ async function saveGoalsToServer() {
         goal_weekly_erg: gwe ? parseFloat(gwe) : null
       })
     });
-  } catch (err) { console.error('Failed to save goals:', err); }
+  } catch (err) {
+    alertFailure('Your goal change was not saved.', err);
+    // Put back whatever the server actually has.
+    if (isLoggedIn()) fetchGoals();
+  }
 }
 
 async function fetchWeights() {
-  weightEntries = await (await authFetch('/api/weights')).json();
+  try {
+    weightEntries = await (await authFetch('/api/weights')).json();
+  } catch (err) { console.error('Failed to load weights:', err); } // keep the entries we already have
   renderWeightTable();
   renderWeightChart();
   updateHeroStats();
@@ -638,19 +670,29 @@ editModal.addEventListener('click', (e) => { if (e.target === editModal) editMod
 editForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   const id = editIdInput.value, w = parseFloat(editWeightInput.value);
-  await authFetch(`/api/weights/${id}`, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({weight: w}) });
-  editModal.classList.remove('active');
-  await fetchWeights();
-  showMsg(weightMsg, 'Entry updated.', 'success');
+  try {
+    await authFetch(`/api/weights/${id}`, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({weight: w}) });
+    editModal.classList.remove('active');
+    await fetchWeights();
+    showMsg(weightMsg, 'Entry updated.', 'success');
+  } catch (err) {
+    alertFailure('Could not update this entry.', err);
+    fetchWeights();
+  }
 });
 
 document.getElementById('delete-weight').addEventListener('click', async () => {
   const id = editIdInput.value;
   if (!confirm('Delete this weight entry?')) return;
-  await authFetch(`/api/weights/${id}`, { method: 'DELETE' });
-  editModal.classList.remove('active');
-  await fetchWeights();
-  showMsg(weightMsg, 'Entry deleted.', 'success');
+  try {
+    await authFetch(`/api/weights/${id}`, { method: 'DELETE' });
+    editModal.classList.remove('active');
+    await fetchWeights();
+    showMsg(weightMsg, 'Entry deleted.', 'success');
+  } catch (err) {
+    alertFailure('Could not delete this entry.', err);
+    fetchWeights();
+  }
 });
 
 // ===================== 2K ERG TAB =====================
@@ -859,7 +901,9 @@ document.querySelectorAll('.chart-toggle .toggle-btn[data-table-unit]').forEach(
 });
 
 async function fetchErgTimes() {
-  ergEntries = await (await authFetch('/api/ergtimes')).json();
+  try {
+    ergEntries = await (await authFetch('/api/ergtimes')).json();
+  } catch (err) { console.error('Failed to load 2K times:', err); } // keep the entries we already have
   renderErgTable();
   renderErgChart();
   updateHeroStats();
@@ -1092,19 +1136,29 @@ ergEditForm.addEventListener('submit', async (e) => {
   const id = ergEditId.value;
   const timeSec = parseTime(ergEditTime.value);
   if (isNaN(timeSec)) return showMsg(ergMsg, 'Enter time as M:SS.s', 'error');
-  await authFetch(`/api/ergtimes/${id}`, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ time_seconds: timeSec }) });
-  ergEditModal.classList.remove('active');
-  await fetchErgTimes();
-  showMsg(ergMsg, 'Entry updated.', 'success');
+  try {
+    await authFetch(`/api/ergtimes/${id}`, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ time_seconds: timeSec }) });
+    ergEditModal.classList.remove('active');
+    await fetchErgTimes();
+    showMsg(ergMsg, 'Entry updated.', 'success');
+  } catch (err) {
+    alertFailure('Could not update this entry.', err);
+    fetchErgTimes();
+  }
 });
 
 document.getElementById('delete-erg').addEventListener('click', async () => {
   const id = ergEditId.value;
   if (!confirm('Delete this 2K entry?')) return;
-  await authFetch(`/api/ergtimes/${id}`, { method: 'DELETE' });
-  ergEditModal.classList.remove('active');
-  await fetchErgTimes();
-  showMsg(ergMsg, 'Entry deleted.', 'success');
+  try {
+    await authFetch(`/api/ergtimes/${id}`, { method: 'DELETE' });
+    ergEditModal.classList.remove('active');
+    await fetchErgTimes();
+    showMsg(ergMsg, 'Entry deleted.', 'success');
+  } catch (err) {
+    alertFailure('Could not delete this entry.', err);
+    fetchErgTimes();
+  }
 });
 
 // ===================== SHARED CHART OPTIONS =====================
@@ -1307,7 +1361,7 @@ if (practiceMinsInput) {
 async function fetchPractice() {
   try {
     practiceEntries = await (await authFetch('/api/ergpractice')).json();
-  } catch (e) { practiceEntries = []; }
+  } catch (err) { console.error('Failed to load practice:', err); } // keep the entries we already have
   renderPracticeTable();
   renderPracticeChart();
   updateHeroStats();
@@ -1372,9 +1426,14 @@ function renderPracticeTable() {
 window.deletePracticeDay = async function(date) {
   if (!confirm('Delete all practice entries for ' + formatDate(date) + '?')) return;
   const toDelete = practiceEntries.filter(e => e.date === date);
+  let failure = null;
   for (const e of toDelete) {
-    await authFetch(`/api/ergpractice/${e.id}`, { method: 'DELETE' });
+    // One entry failing does not stop the rest from being deleted.
+    try {
+      await authFetch(`/api/ergpractice/${e.id}`, { method: 'DELETE' });
+    } catch (err) { failure = err; }
   }
+  if (failure) alertFailure('Could not delete every practice entry for that day.', failure);
   await fetchPractice();
 };
 
