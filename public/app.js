@@ -57,6 +57,16 @@ async function authFetch(url, options = {}) {
   return res;
 }
 
+// Delete one entry. If the server says it is already gone (deleted on another
+// device, or Delete pressed twice), that counts as deleted.
+async function deleteOnServer(url) {
+  try {
+    await authFetch(url, { method: 'DELETE' });
+  } catch (err) {
+    if (err.message !== 'Entry not found') throw err; // the server's reply for a missing entry
+  }
+}
+
 function showApp() {
   document.getElementById('login-screen').style.display = 'none';
   document.getElementById('app-wrapper').style.display = 'block';
@@ -87,9 +97,11 @@ window.handleGoogleSignIn = async function(response) {
     if (data.token) {
       setAuth(data.token, data.user);
       showApp();
-      // Start from empty lists, so a failed load can never leave the
-      // previous account's entries on screen.
+      // Start from empty lists and redraw, so the previous account's entries
+      // are never on screen while this account's data loads, or if it fails to.
       weightEntries = []; ergEntries = []; practiceEntries = [];
+      renderWeightTable(); renderWeightChart(); renderErgTable(); renderErgChart();
+      renderPracticeTable(); renderPracticeChart(); updateHeroStats();
       fetchGoals();
       fetchWeights();
       fetchPractice();
@@ -672,27 +684,26 @@ editForm.addEventListener('submit', async (e) => {
   const id = editIdInput.value, w = parseFloat(editWeightInput.value);
   try {
     await authFetch(`/api/weights/${id}`, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({weight: w}) });
-    editModal.classList.remove('active');
-    await fetchWeights();
-    showMsg(weightMsg, 'Entry updated.', 'success');
   } catch (err) {
     alertFailure('Could not update this entry.', err);
-    fetchWeights();
+    return fetchWeights(); // the entry may have been deleted somewhere else
   }
+  editModal.classList.remove('active');
+  await fetchWeights();
+  showMsg(weightMsg, 'Entry updated.', 'success');
 });
 
 document.getElementById('delete-weight').addEventListener('click', async () => {
   const id = editIdInput.value;
   if (!confirm('Delete this weight entry?')) return;
   try {
-    await authFetch(`/api/weights/${id}`, { method: 'DELETE' });
-    editModal.classList.remove('active');
-    await fetchWeights();
-    showMsg(weightMsg, 'Entry deleted.', 'success');
+    await deleteOnServer(`/api/weights/${id}`);
   } catch (err) {
-    alertFailure('Could not delete this entry.', err);
-    fetchWeights();
+    return alertFailure('Could not delete this entry.', err);
   }
+  editModal.classList.remove('active');
+  await fetchWeights();
+  showMsg(weightMsg, 'Entry deleted.', 'success');
 });
 
 // ===================== 2K ERG TAB =====================
@@ -1138,27 +1149,26 @@ ergEditForm.addEventListener('submit', async (e) => {
   if (isNaN(timeSec)) return showMsg(ergMsg, 'Enter time as M:SS.s', 'error');
   try {
     await authFetch(`/api/ergtimes/${id}`, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ time_seconds: timeSec }) });
-    ergEditModal.classList.remove('active');
-    await fetchErgTimes();
-    showMsg(ergMsg, 'Entry updated.', 'success');
   } catch (err) {
     alertFailure('Could not update this entry.', err);
-    fetchErgTimes();
+    return fetchErgTimes(); // the entry may have been deleted somewhere else
   }
+  ergEditModal.classList.remove('active');
+  await fetchErgTimes();
+  showMsg(ergMsg, 'Entry updated.', 'success');
 });
 
 document.getElementById('delete-erg').addEventListener('click', async () => {
   const id = ergEditId.value;
   if (!confirm('Delete this 2K entry?')) return;
   try {
-    await authFetch(`/api/ergtimes/${id}`, { method: 'DELETE' });
-    ergEditModal.classList.remove('active');
-    await fetchErgTimes();
-    showMsg(ergMsg, 'Entry deleted.', 'success');
+    await deleteOnServer(`/api/ergtimes/${id}`);
   } catch (err) {
-    alertFailure('Could not delete this entry.', err);
-    fetchErgTimes();
+    return alertFailure('Could not delete this entry.', err);
   }
+  ergEditModal.classList.remove('active');
+  await fetchErgTimes();
+  showMsg(ergMsg, 'Entry deleted.', 'success');
 });
 
 // ===================== SHARED CHART OPTIONS =====================
@@ -1430,10 +1440,10 @@ window.deletePracticeDay = async function(date) {
   for (const e of toDelete) {
     // One entry failing does not stop the rest from being deleted.
     try {
-      await authFetch(`/api/ergpractice/${e.id}`, { method: 'DELETE' });
+      await deleteOnServer(`/api/ergpractice/${e.id}`);
     } catch (err) { failure = err; }
   }
-  if (failure) alertFailure('Could not delete every practice entry for that day.', failure);
+  if (failure) alertFailure('Could not delete all the practice entries for that day.', failure);
   await fetchPractice();
 };
 
